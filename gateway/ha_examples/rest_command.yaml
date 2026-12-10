@@ -1,0 +1,68 @@
+# =============================================================================
+# Home Assistant Integration Example (configuration.yaml / automations.yaml)
+#
+# Caller (HA) owns:
+#   - `time_text` (e.g. formatted date/time string, or empty if no clock wanted)
+#   - `panel`     (open content slot: freely mix appliance alerts, todos, codes)
+#
+# Gateway owns:
+#   - Zone B local sensor values (from ESP32-C3 60s BLE uplink)
+#   - Deterministic >=16px BWR rendering, compression, throttling, BLE delivery
+# =============================================================================
+
+rest_command:
+  eink_living_room_update:
+    url: "http://<FNOS_HOST_IP>:8780/api/v1/devices/living_room/display"
+    method: PUT
+    content_type: "application/json; charset=utf-8"
+    payload: "{{ payload_json }}"
+
+# Example Automation:
+# Combines washer-done reminder + family todos + pickup code into Zone C
+automation:
+  - alias: "E-Ink 客厅看板同步"
+    trigger:
+      - platform: time_pattern
+        minutes: "/10"
+      - platform: state
+        entity_id:
+          - binary_sensor.washer_clothes_waiting
+          - todo.family_tasks
+    action:
+      - service: rest_command.eink_living_room_update
+        data:
+          payload_json: >-
+            {% set weekdays = ['周一','周二','周三','周四','周五','周六','周日'] %}
+            {% set now_str = now().strftime('%m/%d ') ~ weekdays[now().weekday()] ~ now().strftime(' %H:%M') %}
+            {% set ns = namespace(items=[]) %}
+
+            {# 1. Dynamic appliance alert (e.g., washer finished, clothes not removed) #}
+            {% if is_state('binary_sensor.washer_clothes_waiting', 'on') %}
+              {% set ns.items = ns.items + [{
+                'type': 'alert',
+                'text': '洗衣机已完成未取',
+                'tag': states('sensor.washer_wait_minutes') ~ 'm',
+                'color': 'red'
+              }] %}
+            {% endif %}
+
+            {# 2. Static / dynamic reminders & todos (caller has 100% layout freedom) #}
+            {% set ns.items = ns.items + [
+              {'type': 'todo', 'text': '丢垃圾（厨余/回收）'},
+              {'type': 'info', 'text': '丰巢东门快递', 'tag': '4821'},
+              {'type': 'done', 'text': '给客厅绿植浇水'}
+            ] %}
+
+            {{ {
+              'mode': 'split',
+              'room': '客厅',
+              'time_text': now_str,
+              'panel': {
+                'title': '客厅动态',
+                'badge': {'text': '1告警', 'color': 'red'} if is_state('binary_sensor.washer_clothes_waiting', 'on') else {'text': '3项', 'color': 'black'},
+                'items': ns.items
+              },
+              'policy': {
+                'priority': 'urgent' if is_state('binary_sensor.washer_clothes_waiting', 'on') else 'normal'
+              }
+            } | tojson }}

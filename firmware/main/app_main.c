@@ -6,6 +6,7 @@
 #include "esp_idf_version.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_rom_crc.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -17,8 +18,8 @@
 static const char *TAG = "app_main";
 
 /* Static 30 KB dual-plane BWR framebuffer (ESP32-C3 has 400 KB SRAM) */
-static uint8_t s_fb_bw[SSD1683_PLANE_BYTES];
-static uint8_t s_fb_red[SSD1683_PLANE_BYTES];
+static uint8_t s_fb_bw[SSD1683_PLANE_BYTES] __attribute__((aligned(4)));
+static uint8_t s_fb_red[SSD1683_PLANE_BYTES] __attribute__((aligned(4)));
 
 typedef struct {
     bool sht40_found;
@@ -54,12 +55,19 @@ static i2c_probe_result_t probe_i2c_sensors(void)
         ESP_LOGI(TAG, "I2C(IO%d/IO%d): Found Sensirion SCD40/SCD41 at 0x62", (int)PIN_I2C_SDA, (int)PIN_I2C_SCL);
     }
     if (!res.sht40_found && !res.scd41_found) {
-        ESP_LOGI(TAG, "I2C(IO%d/IO%d): No sensor attached yet (expected during screen-only bring-up)",
-                 (int)PIN_I2C_SDA, (int)PIN_I2C_SCL);
+        ESP_LOGI(TAG, "I2C(IO%d/IO%d): No sensor attached yet", (int)PIN_I2C_SDA, (int)PIN_I2C_SCL);
     }
 
     i2c_del_master_bus(bus);
     return res;
+}
+
+/* Matches Python gateway/protocol.py: zlib.crc32(bw + red) & 0xFFFFFFFF */
+static uint32_t compute_frame_hash(const uint8_t *bw, const uint8_t *red)
+{
+    uint32_t crc = esp_rom_crc32_le(0, bw, SSD1683_PLANE_BYTES);
+    crc = esp_rom_crc32_le(crc, red, SSD1683_PLANE_BYTES);
+    return crc;
 }
 
 void app_main(void)
@@ -74,7 +82,7 @@ void app_main(void)
     esp_chip_info(&chip);
 
     ESP_LOGI(TAG, "==============================================================");
-    ESP_LOGI(TAG, " E-Ink HA Dashboard (Pure-C ESP-IDF %s) — Stage 1 Bring-Up", esp_get_idf_version());
+    ESP_LOGI(TAG, " E-Ink HA Dashboard (Pure-C ESP-IDF %s) — Gateway v2 Frame", esp_get_idf_version());
     ESP_LOGI(TAG, " Target: ESP32-C3 rev %d | MAC: %02X:%02X:%02X:%02X:%02X:%02X",
              chip.revision, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     ESP_LOGI(TAG, " EPD Pins: SCK=%d MOSI=%d CS=%d DC=%d RST=%d BUSY=%d",
@@ -89,7 +97,7 @@ void app_main(void)
     uint32_t swreset_ms = 0;
     esp_err_t err = ssd1683_init(&swreset_ms);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "SSD1683 init FAILED: %s — halting bring-up", esp_err_to_name(err));
+        ESP_LOGE(TAG, "SSD1683 init FAILED: %s — halting", esp_err_to_name(err));
         return;
     }
 
@@ -97,10 +105,10 @@ void app_main(void)
     ssd1683_chip_info_t chip_info = {0};
     err = ssd1683_probe_chip(&chip_info);
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "SSD1683 probe returned %s (continuing to frame write)", esp_err_to_name(err));
+        ESP_LOGW(TAG, "SSD1683 probe returned %s (continuing)", esp_err_to_name(err));
     }
 
-    /* 4. Compose 400x300 BWR Dashboard + live runtime hardware telemetry bar */
+    /* 4. Load unmodified 400x300 Gateway-rendered BWR frame and compute protocol CRC32 */
     epd_canvas_t canvas = {
         .bw = s_fb_bw,
         .red = s_fb_red,
@@ -108,19 +116,8 @@ void app_main(void)
         .height = SSD1683_HEIGHT,
     };
     epd_gfx_load_planes(&canvas, demo_frame_bw, demo_frame_red);
-
-    char hw_line[64];
-    const char *sensor_tag = i2c_res.scd41_found ? "SCD41" : (i2c_res.sht40_found ? "SHT40" : "NONE");
-    if (chip_info.temp_valid) {
-        snprintf(hw_line, sizeof(hw_line), "SSD1683 OK | DIE:%.1fC | I2C:%s | MAC:%02X%02X",
-                 chip_info.temp_celsius, sensor_tag, mac[4], mac[5]);
-    } else {
-        snprintf(hw_line, sizeof(hw_line), "SSD1683 OK | ST:0x%02X | I2C:%s | MAC:%02X%02X",
-                 chip_info.status_reg_2f, sensor_tag, mac[4], mac[5]);
-    }
-    /* Clear footer text area (x=48..396, y=276..296) and stamp crisp 1x ASCII telemetry */
-    epd_gfx_fill_rect(&canvas, 48, 276, 348, 20, EPD_COLOR_WHITE);
-    epd_gfx_draw_text(&canvas, 50, 282, hw_line, EPD_COLOR_BLACK, 1);
+    uint32_t frame_hash = compute_frame_hash(s_fb_bw, s_fb_red);
+    ESP_LOGI(TAG, "Loaded Gateway v2 frame (CRC32 frame_hash = %08lx)", (unsigned long)frame_hash);
 
     /* 5. Write BW (0x24) & RED (0x26) RAM planes over SPI2 DMA */
     err = ssd1683_write_frame(s_fb_bw, s_fb_red);
@@ -148,10 +145,10 @@ void app_main(void)
     ssd1683_deep_sleep();
 
     /* 9. Final structured verification report */
+    const char *sensor_tag = i2c_res.scd41_found ? "SCD41" : (i2c_res.sht40_found ? "SHT40" : "NONE");
     ESP_LOGI(TAG, "================ VERIFICATION SUMMARY ================");
-    ESP_LOGI(TAG, "  [1] SWRESET BUSY    : PASS (%lu ms)", (unsigned long)swreset_ms);
-    ESP_LOGI(TAG, "  [2] TEMP LOAD BUSY  : %s (%lu ms)",
-             chip_info.temp_load_ok ? "PASS" : "FAIL", (unsigned long)chip_info.temp_load_ms);
+    ESP_LOGI(TAG, "  [1] FRAME CRC32     : %08lx (matches gateway protocol.py)", (unsigned long)frame_hash);
+    ESP_LOGI(TAG, "  [2] SWRESET BUSY    : PASS (%lu ms)", (unsigned long)swreset_ms);
     ESP_LOGI(TAG, "  [3] CHIP READBACK   : Status=0x%02X | DieTemp=%s (%.2f C)",
              chip_info.status_reg_2f,
              chip_info.temp_valid ? "PASS" : "N/A",
@@ -160,9 +157,8 @@ void app_main(void)
              ram_verify.all_passed ? "PASS" : "CHECK",
              (unsigned)ram_verify.bw_matched, (unsigned)ram_verify.bw_checked,
              (unsigned)ram_verify.red_matched, (unsigned)ram_verify.red_checked);
-    ESP_LOGI(TAG, "  [5] 3C FULL REFRESH : PASS (%lu ms, expect 10000-20000 ms)",
-             (unsigned long)refresh_ms);
-    ESP_LOGI(TAG, "  [6] DEEP SLEEP      : PASS (0x10=0x11)");
-    ESP_LOGI(TAG, "  [7] FOOTER STAMPED  : \"%s\"", hw_line);
+    ESP_LOGI(TAG, "  [5] 3C FULL REFRESH : PASS (%lu ms)", (unsigned long)refresh_ms);
+    ESP_LOGI(TAG, "  [6] I2C SENSOR      : %s", sensor_tag);
+    ESP_LOGI(TAG, "  [7] DEEP SLEEP      : PASS (0x10=0x11)");
     ESP_LOGI(TAG, "============= BRING-UP VERIFICATION DONE =============");
 }

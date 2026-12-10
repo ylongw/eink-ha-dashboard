@@ -12,9 +12,9 @@
 
 | 模块 | 当前版本 | 验证状态 | 说明 |
 | :--- | :--- | :--- | :--- |
-| **嵌入式固件 (`firmware/`)** | **Stage 1 Bring-Up** (`ESP-IDF v5.5` 纯 C) | **已实机烧录并完成硬件回读 + 肉眼点亮验收** | 400×300 BWR 双平面显示正常、红黑白极性与正立方向 100% 匹配、SPI 芯片状态/温度/显存三重回读通过 |
-| **参数化外壳 (`src/eink_dashboard_v1.py`)** | **`v2` 超窄边框双 USB-C 概念版** | **CAD 预览与 DFM 核验通过（尚未卡尺复测、未切片、未实物打印）** | 50 零件零干涉、P2S PETG FDM DFM 通过，待传感器/电池焊接后卡尺复测微调再打印 |
-| **BLE 网关与渲染服务** | 架构定稿 | 规划中（Stage 3） | 独立运行于 FnOS 宿主机（独占板载蓝牙 `hci0`），与 HA 通过 MQTT / WebSocket 解耦 |
+| **嵌入式固件 (`firmware/`)** | **Stage 1.5** (`ESP-IDF v5.5` 纯 C) | **已实机烧录并完成硬件回读 + 新版 `≥ 16 px` 实屏点亮验收** | 400×300 BWR 双平面、SPI 状态/温度/显存三重回读通过，C 端 `esp_rom_crc32_le` 与 Python 网关 `frame_hash` (`718c9be9`) 逐位一致 |
+| **网关与渲染服务 (`gateway/`)** | **v0.2.0 确定性画布网关** | **已跑通完整软件闭环与 E2E 测试（4/4 PASS）** | 零冗余依赖（stdlib + Pillow），时间与右侧内容完全交由 HA 传入；支持 `split`/`full`/`raw`、zlib 10× 压缩（30 KB → 2.8 KB）、60 s 上行节流与 `urgent` 绕过 |
+| **参数化外壳 (`src/eink_dashboard_v1.py`)** | **`v2` 超窄边框双 USB-C 概念版** | **CAD 预览与 DFM 核验通过（尚未卡尺复测、未切片、未实物打印）** | 50 零件零干涉、P2S PETG FDM DFM 通过，待电池与传感器实焊后卡尺复测再打印 |
 
 ---
 
@@ -59,12 +59,21 @@
 
 ---
 
-## 二、系统架构设计（薄客户端 + FnOS 独立 BLE 网关）
+## 二、确定性画布网关 (`gateway/`) 与接口契约
 
-为什么采用**独立网关服务（FnOS 宿主机）**而不是塞进 Home Assistant 插件内部？
-1. **硬件直通最干净**：蓝牙适配器（Beelink ME mini 板载 Intel AX211 BT 5.3 `/sys/class/bluetooth/hci0`）直接归 FnOS 宿主机 BlueZ 管理，避免把物理蓝牙强行透传给 libvirt 虚拟机里的 HA OS 导致重启掉设备或驱动冲突。
-2. **职责彻底解耦**：HA 只负责「数据事实源」（温湿度实体、Todo 列表、天气、日程、提醒规则）；独立网关负责「复杂图形排版 + 1-bit BWR 抖动/字库渲染 + 帧哈希去重 + 刷新节流/夜间免打扰 + BLE 拆包下发」；ESP32-C3 只做极简低功耗执行器，固件几乎无需随 UI 改版而重刷。
-3. **天然支持多屏扩展**：一台 FnOS 网关通过设备 MAC 映射管理客厅、卧室、玄关等多块看板，独立配置各房间布局与刷新策略。
+网关不绑定任何具体业务语义（不写死 Todo，也不隐式注入本机时间），而是作为 **400×300 @ 120 DPI 墨水屏显示与蓝牙投递网关**：
+- **调用端（HA / 自动化脚本）全权决定**：顶栏房间名与时间字符串 `time_text`、右侧开放内容区（`Zone C`）的标题/徽章/自由混排条目（`alert`/`todo`/`done`/`info`/`kv`）及刷新优先级（`normal`/`urgent`）。
+- **网关负责**：`Zone B` 本地传感器遥测聚合（来自终端 60 s 上报）、硬性 `≥ 16 px` 粗体防发虚排版与像素级自动折行/截断、`EINK v1` 二进制 zlib 压缩封包（30 KB → ~2.8 KB）与 CRC32 校验、最短刷新间隔节流与 BLE GATT 投递。
+
+| Split 分栏模式 (`≥ 16 px` 新排版) | Full 全屏告警模式 |
+| :---: | :---: |
+| ![Split 预览](previews/v2_gateway_split_preview.png) | ![Full 预览](previews/v2_gateway_full_preview.png) |
+
+### 网关 REST API 与 HA 接入
+- `PUT /api/v1/devices/{id}/display`：HA 通过原生 `rest_command` 推送开放区 JSON（见 [`gateway/ha_examples/rest_command.yaml`](gateway/ha_examples/rest_command.yaml)），返回 `frame_hash`、压缩体积、渲染条数与 `truncated` 标志。
+- `POST /api/v1/devices/{id}/uplink`：接收终端 60 s 遥测与当前 `current_frame_hash`，经阈值和节流判定后返回 `need_refresh` 决策。
+- `GET /api/v1/devices/{id}/preview.png?scale=2`：实时查看 1:1 / 2× 像素级 BWR 渲染效果。
+- `GET /api/v1/devices/{id}/frame.bin`：拉取带 24 字节包头与双重 CRC32 校验的 `EINK v1` 压缩二进制帧。
 
 ```mermaid
 flowchart LR
@@ -75,49 +84,56 @@ flowchart LR
         SENS --> MCU --> EPD
     end
 
-    subgraph Gateway["FnOS 宿主机 · 独立 BLE 网关服务 (Python + BlueZ)"]
+    subgraph Gateway["FnOS 宿主机 · 独立 BLE 渲染网关 (gateway/)"]
         SCAN["BLE 监听 / GATT 客户端<br/>(Intel AX211 hci0)"]
-        LOGIC["策略引擎<br/>(Hash 比对 / 节流 / 夜间静默 / 多屏路由)"]
-        RENDER["BWR 渲染引擎<br/>(PIL >=16px 大字排版 + RLE/zlib 压缩)"]
+        LOGIC["策略引擎 (scheduler.py)<br/>(CRC32 比对 / 节流 / urgent 绕过)"]
+        RENDER["确定性 BWR 渲染器 (renderer.py)<br/>(>=16px 大字排版 + zlib ~2.8KB)"]
         SCAN <--> LOGIC <--> RENDER
     end
 
     subgraph HA["Home Assistant OS (VM)"]
         MQTT["MQTT Auto-Discovery<br/>(温湿度 / CO2 / 电量实体)"]
-        STATE["HA 状态源<br/>(todo.* / 天气 / 日历 / Webhook)"]
+        REST["rest_command / 自动化<br/>(决定时间 + 自由编排 Zone C 内容)"]
     end
 
-    MCU -- "1. 每 60s BLE 广播<br/>(温湿度/CO2/电量 + 当前 frame_hash)" --> SCAN
+    MCU -- "1. 每 60s BLE 广播<br/>(温湿度/CO2/电量 + current_frame_hash)" --> SCAN
     SCAN -- "2. 上报传感器数值" --> MQTT
-    STATE -- "3. WebSocket 订阅 / Webhook 触发" --> LOGIC
-    SCAN -- "4. Hash 变更时 GATT 2M PHY 下发<br/>(~2-5KB 压缩帧, <0.3s)" --> MCU
+    REST -- "3. PUT /display<br/>(时间 + 提醒/待办/快递混排 JSON)" --> LOGIC
+    SCAN -- "4. Hash 变更时 GATT 2M PHY 下发<br/>(~2.8KB EINK v1 帧, <0.3s)" --> MCU
 ```
-
-### 核心通信与低功耗节拍
-- **上行（每 60 秒）**：ESP32-C3 定时唤醒 → 读取温湿度（若为 SCD41 则每 60 s 跑 `measure_single_shot_rht_only`，每 5 min 跑完整 CO₂ 测量）+ 电池电压 → 发送轻量 BLE 广播（兼容 BTHome v2 字段 + 4 字节 `current_frame_hash`）→ 打开约 `100~200 ms` 短窗口等待网关是否发起 GATT 连接；若无新画面则立即回 Deep Sleep。
-- **下行（按需刷新）**：FnOS 网关发现 `target_hash != device.current_frame_hash` 且满足节流条件（例如距上次刷屏 ≥ 5 分钟、非夜间静默时段）→ 主动 GATT 连接设备，使用 2M PHY + 247B MTU 在 `< 0.3 s` 内下发压缩后的 BWR 帧（`30 KB` 经 RLE/zlib 通常仅 `2~5 KB`）→ ESP32-C3 校验 CRC 后解压刷屏并更新 RTC 内存中的 `current_frame_hash` → 休眠。
 
 ---
 
 ## 三、后续路线图（Roadmap）
 
 - [x] **Stage 1：纯 C ESP-IDF 底座与 SSD1683 实机点亮回读验收**
-- [ ] **Stage 2：低功耗与传感固件**
-  - 接入 `GY-SHT40`（`0x44`）与 `SCD41`（`0x62`）I²C 驱动及自适应探测
-  - 引入 NimBLE：实现 60 s 周期唤醒 + BLE 广播（传感器数据 + `frame_hash`）+ 短窗口 GATT 帧接收与 zlib/RLE 解压刷屏 + ESP32-C3 Deep Sleep
-  - 接入 `GPIO0` 分压电池电量检测
-- [ ] **Stage 3：FnOS 独立 BLE 网关与 16px+ 高可读性渲染服务**
-  - 在 FnOS 上启用 BlueZ (`hci0`)，搭建 Docker 化 Python BLE 网关（`bleak` + MQTT Discovery + HA WebSocket/Webhook）
-  - 重构 400×300 BWR 模板（全面采用 `≥ 16 px` 大字号与像素级中文渲染，消除小字发虚），支持多房间设备配置与刷新节流
+- [x] **Stage 1.5：确定性画布网关软件闭环 (`gateway/`)、E2E 测试、`≥ 16 px` 新版排版与跨端 CRC32 真机验证**
+- [ ] **Stage 2：电源/传感与低功耗 BLE 固件**
+  - 实测 `305060` 电池 + 4.2 V 充电保护板 + 拨动开关充放电通路与 `IO0` 电量采样
+  - 焊接并接入 `SCD41` (`0x62`) / `GY-SHT40` (`0x44`) I²C 驱动
+  - 引入 NimBLE：实现 60 s 周期唤醒广播（传感器 + `frame_hash`）+ 短窗口 GATT 接收 `EINK v1` 压缩帧（zlib 解压 + CRC32 校验）+ Deep Sleep
+- [ ] **Stage 3：FnOS 宿主机蓝牙传输层与 HA 实网联动**
+  - 启用 FnOS `hci0` BlueZ，给 `gateway/` 挂接 `bleak` BLE 传输与 MQTT Auto-Discovery 发布器
+  - 在 HA 中配置 `rest_command.yaml`，跑通洗衣机超时提醒 + 待办 + 快递码实时推送
 - [ ] **Stage 4：结构卡尺复测与整机装配**
-  - 焊齐电池、充电板、拨动开关与传感器，实测厚度与线束余量并微调 `eink_dashboard_v1.py`
-  - 切片打印 PETG 外壳、埋入 4× `N38` 磁铁并完成实机续航测试
+  - 焊齐全部硬件后卡尺复测微调 `eink_dashboard_v1.py`，切片打印 PETG 外壳、埋入 4× `N38` 磁铁并做续航实测
 
 ---
 
-## 快速构建命令
+## 快速构建与测试命令
 
-### 1. 编译与烧录固件（ESP-IDF v5.5）
+### 1. 运行网关端到端测试 & 本地启动 API 服务
+```bash
+python3 -m unittest discover -s gateway/tests -v
+python3 -m gateway.server --host 0.0.0.0 --port 8780
+```
+
+### 2. 用网关渲染示例并同步导出固件头文件
+```bash
+python3 gateway/tools/render_to_firmware.py
+```
+
+### 3. 编译与烧录固件（ESP-IDF v5.5）
 ```bash
 source ~/esp/esp-idf/export.sh
 cd firmware
@@ -126,12 +142,7 @@ idf.py build
 idf.py -p /dev/cu.usbmodem1101 flash monitor
 ```
 
-### 2. 重新生成演示画面头文件
-```bash
-python3 firmware/tools/gen_demo_frame.py
-```
-
-### 3. 重建 3D 外壳模型
+### 4. 重建 3D 外壳模型
 ```bash
 ~/.local/bin/cad run src/eink_dashboard_v1.py
 ```

@@ -1,0 +1,12 @@
+services:
+  eink-gateway:
+    build: .
+    container_name: eink-ha-gateway
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      - TZ=Asia/Shanghai
+    # Uncomment in Stage 3 when enabling direct FnOS BlueZ (hci0) BLE transport:
+    # volumes:
+    #   - /var/run/dbus:/var/run/dbus
+    # privileged: true
