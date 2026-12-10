@@ -1,0 +1,18 @@
+# ESP-IDF build & local config outputs
+firmware/build/
+firmware/sdkconfig
+firmware/sdkconfig.old
+firmware/managed_components/
+firmware/dependencies.lock
+
+# Python / CAD caches
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+tmp/
+
+# OS / Editor
+.DS_Store
+*.swp
+*.bak-*
