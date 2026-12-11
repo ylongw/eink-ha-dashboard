@@ -1,33 +1,68 @@
 # =============================================================================
-# Home Assistant Integration Example (configuration.yaml / automations.yaml)
+# Home Assistant 完整接入配置 (直接粘贴到 HA configuration.yaml / packages/eink_dashboard.yaml)
 #
-# Caller (HA) owns:
-#   - `time_text` (e.g. formatted date/time string, or empty if no clock wanted)
-#   - `panel`     (open content slot: freely mix appliance alerts, todos, codes)
-#
-# Gateway owns:
-#   - Zone B local sensor values (from ESP32-C3 60s BLE uplink)
-#   - Deterministic >=16px BWR rendering, compression, throttling, BLE delivery
+# 架构职责：
+#   1. 传感器上报（零 Token 拉取方案）：HA 通过 `rest:` 每 60s 拉取 FnOS 网关状态，
+#      自动生成 温度 / 湿度 / CO2 / 电量 / 蓝牙信号 5 个 HA 实体。
+#      （若在 FnOS 网关 .env 填入 HA_TOKEN，网关还会额外实时主动 POST /api/states 推送！）
+#   2. 屏幕下发（HA 全权掌控时间与右侧开放内容区）：HA 通过 `rest_command`
+#      把时间 + 待办 + 洗衣机/快递等动态提醒推给 FnOS 网关，由网关排版压缩并经 BLE 刷屏。
 # =============================================================================
+
+rest:
+  - resource: "http://192.168.0.229:8780/api/v1/devices/living_room/status"
+    scan_interval: 60
+    sensor:
+      - name: "客厅墨水屏 温度"
+        unique_id: eink_living_room_temperature
+        value_template: "{{ value_json.telemetry.temperature_c if value_json.telemetry else none }}"
+        unit_of_measurement: "°C"
+        device_class: temperature
+        state_class: measurement
+      - name: "客厅墨水屏 湿度"
+        unique_id: eink_living_room_humidity
+        value_template: "{{ value_json.telemetry.humidity_pct if value_json.telemetry else none }}"
+        unit_of_measurement: "%"
+        device_class: humidity
+        state_class: measurement
+      - name: "客厅墨水屏 二氧化碳"
+        unique_id: eink_living_room_co2
+        value_template: "{{ value_json.telemetry.co2_ppm if value_json.telemetry else none }}"
+        unit_of_measurement: "ppm"
+        device_class: carbon_dioxide
+        state_class: measurement
+      - name: "客厅墨水屏 电量"
+        unique_id: eink_living_room_battery
+        value_template: "{{ value_json.telemetry.battery_pct if value_json.telemetry else none }}"
+        unit_of_measurement: "%"
+        device_class: battery
+        state_class: measurement
+      - name: "客厅墨水屏 蓝牙信号"
+        unique_id: eink_living_room_rssi
+        value_template: "{{ value_json.telemetry.rssi_dbm if value_json.telemetry else none }}"
+        unit_of_measurement: "dBm"
+        device_class: signal_strength
+        state_class: measurement
 
 rest_command:
   eink_living_room_update:
-    url: "http://<FNOS_HOST_IP>:8780/api/v1/devices/living_room/display"
+    url: "http://192.168.0.229:8780/api/v1/devices/living_room/display"
     method: PUT
     content_type: "application/json; charset=utf-8"
     payload: "{{ payload_json }}"
 
-# Example Automation:
-# Combines washer-done reminder + family todos + pickup code into Zone C
+# 示例自动化：将时间 + 家电提醒 + 家庭待办组合下发至客厅墨水屏
 automation:
-  - alias: "E-Ink 客厅看板同步"
+  - id: eink_living_room_sync
+    alias: "E-Ink 客厅看板同步"
     trigger:
       - platform: time_pattern
         minutes: "/10"
-      - platform: state
-        entity_id:
-          - binary_sensor.washer_clothes_waiting
-          - todo.family_tasks
+      # 可按需加入自己的家电/待办实体实现实时触发：
+      # - platform: state
+      #   entity_id:
+      #     - binary_sensor.washer_clothes_waiting
+      #     - todo.family_tasks
     action:
       - service: rest_command.eink_living_room_update
         data:
@@ -36,17 +71,17 @@ automation:
             {% set now_str = now().strftime('%m/%d ') ~ weekdays[now().weekday()] ~ now().strftime(' %H:%M') %}
             {% set ns = namespace(items=[]) %}
 
-            {# 1. Dynamic appliance alert (e.g., washer finished, clothes not removed) #}
+            {# 动态告警示例（若实体存在且为 on 则自动置顶标红） #}
             {% if is_state('binary_sensor.washer_clothes_waiting', 'on') %}
               {% set ns.items = ns.items + [{
                 'type': 'alert',
                 'text': '洗衣机已完成未取',
-                'tag': states('sensor.washer_wait_minutes') ~ 'm',
+                'tag': '待处理',
                 'color': 'red'
               }] %}
             {% endif %}
 
-            {# 2. Static / dynamic reminders & todos (caller has 100% layout freedom) #}
+            {# 日常提醒 / 待办（右侧内容完全由 HA 自由编排） #}
             {% set ns.items = ns.items + [
               {'type': 'todo', 'text': '丢垃圾（厨余/回收）'},
               {'type': 'info', 'text': '丰巢东门快递', 'tag': '4821'},
@@ -59,7 +94,7 @@ automation:
               'time_text': now_str,
               'panel': {
                 'title': '客厅动态',
-                'badge': {'text': '1告警', 'color': 'red'} if is_state('binary_sensor.washer_clothes_waiting', 'on') else {'text': '3项', 'color': 'black'},
+                'badge': {'text': '告警', 'color': 'red'} if is_state('binary_sensor.washer_clothes_waiting', 'on') else {'text': (ns.items | length) ~ '项', 'color': 'black'},
                 'items': ns.items
               },
               'policy': {

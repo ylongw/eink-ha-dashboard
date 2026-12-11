@@ -226,6 +226,15 @@ class GatewayEngine:
                 payload_bytes=payload_bytes,
             )
 
+    def confirm_frame_pushed(self, device_id: str, frame_hash_hex: str) -> None:
+        """Record successful BLE GATT delivery so status reflects in_sync immediately."""
+        now = self._clock()
+        with self._lock:
+            st = self._get_or_create(device_id)
+            st.current_frame_hash = frame_hash_hex
+            st.last_refresh_dispatch_ts = now
+            st.refresh_dispatch_count += 1
+
     def get_device(self, device_id: str) -> DeviceState | None:
         with self._lock:
             return self._devices.get(device_id)

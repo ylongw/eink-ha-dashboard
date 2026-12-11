@@ -1,0 +1,28 @@
+{
+  "devices": {
+    "living_room": {
+      "room": "客厅",
+      "ble_mac": "AC:A2:6A:65:93:8E",
+      "ble_name": "EINK-938E",
+      "min_refresh_sec": 300,
+      "temp_delta_c": 0.4,
+      "humidity_delta_pct": 2.5,
+      "co2_delta_ppm": 60,
+      "initial_display": {
+        "mode": "split",
+        "room": "客厅",
+        "time_text": "等待 HA 同步",
+        "panel": {
+          "title": "客厅看板",
+          "badge": { "text": "在线", "color": "black" },
+          "items": [
+            { "type": "info", "text": "SCD41 CO2+温湿度已接入", "tag": "BLE" },
+            { "type": "info", "text": "温湿度每60s · CO2每5m上报" },
+            { "type": "todo", "text": "可在 HA 配置待办与提醒推送" }
+          ]
+        },
+        "policy": { "priority": "normal" }
+      }
+    }
+  }
+}

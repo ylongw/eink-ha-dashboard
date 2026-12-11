@@ -3,12 +3,19 @@ idf_component_register(
         "app_main.c"
         "ssd1683.c"
         "epd_gfx.c"
+        "scd41.c"
+        "eink_proto.c"
+        "ble_client.c"
     INCLUDE_DIRS
         "."
     REQUIRES
         esp_driver_spi
         esp_driver_gpio
         esp_driver_i2c
+        esp_driver_usb_serial_jtag
         esp_timer
         esp_hw_support
+        esp_rom
+        nvs_flash
+        bt
 )

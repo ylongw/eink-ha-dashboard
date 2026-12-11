@@ -12,9 +12,9 @@
 
 | 模块 | 当前版本 | 验证状态 | 说明 |
 | :--- | :--- | :--- | :--- |
-| **嵌入式固件 (`firmware/`)** | **Stage 1.5** (`ESP-IDF v5.5` 纯 C) | **已实机烧录并完成硬件回读 + 新版 `≥ 16 px` 实屏点亮验收** | 400×300 BWR 双平面、SPI 状态/温度/显存三重回读通过，C 端 `esp_rom_crc32_le` 与 Python 网关 `frame_hash` (`718c9be9`) 逐位一致 |
-| **网关与渲染服务 (`gateway/`)** | **v0.2.0 确定性画布网关** | **已跑通完整软件闭环与 E2E 测试（4/4 PASS）** | 零冗余依赖（stdlib + Pillow），时间与右侧内容完全交由 HA 传入；支持 `split`/`full`/`raw`、zlib 10× 压缩（30 KB → 2.8 KB）、60 s 上行节流与 `urgent` 绕过 |
-| **参数化外壳 (`src/eink_dashboard_v1.py`)** | **`v2` 超窄边框双 USB-C 概念版** | **CAD 预览与 DFM 核验通过（尚未卡尺复测、未切片、未实物打印）** | 50 零件零干涉、P2S PETG FDM DFM 通过，待电池与传感器实焊后卡尺复测再打印 |
+| **嵌入式固件 (`firmware/`)** | **Stage 2** (`ESP-IDF v5.5` 纯 C + NimBLE + SCD41) | **已实机烧录，SCD41 + 60s/300s 节拍 + BLE GATT 无线刷屏闭环验收通过** | `SCD41` (`0x62`, SN `0x846D03073B06`) 实测通读；每 `60s` 快速 50ms 测温湿 (`0x2196`) + 每 `5min` 单次测 CO₂ (`0x219D`)；NimBLE `0xE14B` 广播 + ROM `tinfl` zlib 解压 + 双重 CRC32 + USB 自动常亮 / 电池自动 Deep Sleep |
+| **网关与渲染服务 (`gateway/`)** | **v0.3.0 FnOS BLE + HA 网关** | **已部署至 FnOS (`192.168.0.229:8780`) 并跑通真机蓝牙发现、遥测入库与 GATT 刷屏** | Docker 自包含 BlueZ/D-Bus 驱动 `hci0` + `bleak` 247B MTU 推送；提供 REST API、HA 状态主动推送（`HA_TOKEN`）/ 零 Token `rest:` 拉取 / 可选 MQTT 自动发现；单测 `5/5 PASS` |
+| **参数化外壳 (`src/eink_dashboard_v3.py`)** | **`v3.2 SCD41` 审阅精修版（3.75 mm 三等边 + 分散供电 + 3D 丝印）** | **CAD 审阅预览与 P2S DFM 通过（已入库 Review Studio，尚未切片、未实物打印）** | `94.0×81.8×12.25 mm`（贴合实测 1.89/8.83 mm 玻璃边距，顶/左/右 3.75 mm 对称极窄边）；167 零件 0 干涉、ESP32-C3 单焊盘单线分散走线、4 块板带 3D 引脚丝印、仅用库存 5 色 28AWG 线；导出 [`GLB/`](GLB/) 与 [`STEP/`](STEP/) 供 `Tools/04_reviewer/` 审阅 |
 
 ---
 
@@ -108,15 +108,15 @@ flowchart LR
 
 - [x] **Stage 1：纯 C ESP-IDF 底座与 SSD1683 实机点亮回读验收**
 - [x] **Stage 1.5：确定性画布网关软件闭环 (`gateway/`)、E2E 测试、`≥ 16 px` 新版排版与跨端 CRC32 真机验证**
-- [ ] **Stage 2：电源/传感与低功耗 BLE 固件**
-  - 实测 `305060` 电池 + 4.2 V 充电保护板 + 拨动开关充放电通路与 `IO0` 电量采样
-  - 焊接并接入 `SCD41` (`0x62`) / `GY-SHT40` (`0x44`) I²C 驱动
-  - 引入 NimBLE：实现 60 s 周期唤醒广播（传感器 + `frame_hash`）+ 短窗口 GATT 接收 `EINK v1` 压缩帧（zlib 解压 + CRC32 校验）+ Deep Sleep
-- [ ] **Stage 3：FnOS 宿主机蓝牙传输层与 HA 实网联动**
-  - 启用 FnOS `hci0` BlueZ，给 `gateway/` 挂接 `bleak` BLE 传输与 MQTT Auto-Discovery 发布器
-  - 在 HA 中配置 `rest_command.yaml`，跑通洗衣机超时提醒 + 待办 + 快递码实时推送
-- [ ] **Stage 4：结构卡尺复测与整机装配**
-  - 焊齐全部硬件后卡尺复测微调 `eink_dashboard_v1.py`，切片打印 PETG 外壳、埋入 4× `N38` 磁铁并做续航实测
+- [x] **Stage 2：SCD41 传感驱动与低功耗 NimBLE 固件闭环**
+  - [x] 焊接并接入 `SCD41` (`0x62`) 纯 C I²C 驱动（60s 快速 50ms 温湿度 + 5min 单次 CO₂ 节拍 + `0x36E0` 休眠）
+  - [x] 引入 NimBLE：实现 60s 广播（`0xE14B` 遥测 + `frame_hash`）+ GATT 接收 `EINK v1` 压缩帧（ROM `tinfl` 解压 + 双 CRC32）+ USB/电池自动 Deep Sleep
+  - [ ] 待接入 `305060` 电池 + 4.2 V 充电保护板 + `SS12D00` 开关与 `IO0` 电量 ADC 采样
+- [x] **Stage 3：FnOS 宿主机蓝牙传输层与 HA 实网部署**
+  - [x] Docker 容器化部署至 FnOS（自包含 BlueZ/D-Bus 驱动 `hci0`），跑通真机蓝牙发现与 GATT 无线刷屏
+  - [x] 提供 [`gateway/ha_examples/rest_command.yaml`](gateway/ha_examples/rest_command.yaml)（HA 零 Token `rest:` 传感器 + `rest_command` 下发 + 自动化模板），以及可选 `HA_TOKEN` 主动推流与 MQTT Auto-Discovery
+- [ ] **Stage 4：v3.2 外壳切片打印与整机装配**
+  - 已完成 `v3.2 SCD41` 实测卡尺版建模（`94.0×81.8×12.25 mm`，`3.75 mm` 三等边，167 零件 0 干涉，P2S DFM 通过，已入库 Review Studio）；待确认后切片打印 PETG 外壳、焊齐电池开关并做整机续航实测
 
 ---
 
@@ -142,7 +142,7 @@ idf.py build
 idf.py -p /dev/cu.usbmodem1101 flash monitor
 ```
 
-### 4. 重建 3D 外壳模型
+### 4. 重建 3D 外壳模型（v3.2 SCD41）
 ```bash
-~/.local/bin/cad run src/eink_dashboard_v1.py
+EINK_VARIANT=scd41 ~/.local/bin/cad run src/eink_dashboard_v3.py
 ```

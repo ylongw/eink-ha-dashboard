@@ -1,164 +1,292 @@
+#include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
-#include "driver/i2c_master.h"
+#include "driver/usb_serial_jtag.h"
 #include "esp_chip_info.h"
 #include "esp_idf_version.h"
 #include "esp_log.h"
 #include "esp_mac.h"
-#include "esp_rom_crc.h"
+#include "esp_sleep.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "nvs.h"
+#include "nvs_flash.h"
 
+#include "ble_client.h"
 #include "board_pins.h"
-#include "demo_frame_bwr.h"
-#include "epd_gfx.h"
+#include "eink_proto.h"
+#include "scd41.h"
 #include "ssd1683.h"
 
 static const char *TAG = "app_main";
 
-/* Static 30 KB dual-plane BWR framebuffer (ESP32-C3 has 400 KB SRAM) */
-static uint8_t s_fb_bw[SSD1683_PLANE_BYTES] __attribute__((aligned(4)));
-static uint8_t s_fb_red[SSD1683_PLANE_BYTES] __attribute__((aligned(4)));
+/* =========================================================================
+ * Production Cadence & Power Policy
+ *   - Temp & Humidity : measured & advertised every 60 s (fast 50 ms RHT-only)
+ *   - CO2 (SCD41)     : measured on cold boot + every 5 min (5 x 60 s = 300 s)
+ *                       (saves ~80% CO2 lamp energy -> ~4-5 months on 1200 mAh)
+ *   - USB connected   : stays awake in continuous 60 s FreeRTOS loop so USB
+ *                       logs, flashing, and instant GATT frame pushes work
+ *   - Battery only    : 5 s BLE window per 60 s wake, then ~20 uA Deep Sleep
+ * ========================================================================= */
+#define TELEMETRY_PERIOD_SEC        60
+#define CO2_MEASURE_INTERVAL_CYCLES 5
+#define BATTERY_ADV_WINDOW_MS       5000
+#define BATTERY_GATT_MAX_WAIT_MS    18000
 
-typedef struct {
-    bool sht40_found;
-    bool scd41_found;
-} i2c_probe_result_t;
+/* Contiguous 30 KB dual-plane BWR framebuffer: [0..14999]=BW, [15000..29999]=RED */
+static uint8_t s_fb_bw_red[EINK_RAW_FRAME_BYTES] __attribute__((aligned(4)));
 
-static i2c_probe_result_t probe_i2c_sensors(void)
+/* Retained across ESP32-C3 Deep Sleep wakes */
+static RTC_DATA_ATTR uint16_t s_rtc_seq = 0;
+static RTC_DATA_ATTR uint16_t s_rtc_last_co2_ppm = 0;
+static RTC_DATA_ATTR uint32_t s_rtc_frame_hash = 0;
+static RTC_DATA_ATTR bool     s_rtc_initialized = false;
+
+static uint32_t nvs_load_frame_hash(void)
 {
-    i2c_probe_result_t res = {0};
-
-    i2c_master_bus_config_t bus_cfg = {
-        .i2c_port = I2C_NUM_0,
-        .sda_io_num = PIN_I2C_SDA,
-        .scl_io_num = PIN_I2C_SCL,
-        .clk_source = I2C_CLK_SRC_DEFAULT,
-        .glitch_ignore_cnt = 7,
-        .flags.enable_internal_pullup = true,
-    };
-
-    i2c_master_bus_handle_t bus = NULL;
-    esp_err_t err = i2c_new_master_bus(&bus_cfg, &bus);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "I2C bus init skipped (%s)", esp_err_to_name(err));
-        return res;
+    nvs_handle_t h;
+    uint32_t hash = 0;
+    if (nvs_open("eink", NVS_READONLY, &h) == ESP_OK) {
+        (void)nvs_get_u32(h, "frame_hash", &hash);
+        nvs_close(h);
     }
-
-    if (i2c_master_probe(bus, 0x44, 30) == ESP_OK) {
-        res.sht40_found = true;
-        ESP_LOGI(TAG, "I2C(IO%d/IO%d): Found GY-SHT40 at 0x44", (int)PIN_I2C_SDA, (int)PIN_I2C_SCL);
-    }
-    if (i2c_master_probe(bus, 0x62, 30) == ESP_OK) {
-        res.scd41_found = true;
-        ESP_LOGI(TAG, "I2C(IO%d/IO%d): Found Sensirion SCD40/SCD41 at 0x62", (int)PIN_I2C_SDA, (int)PIN_I2C_SCL);
-    }
-    if (!res.sht40_found && !res.scd41_found) {
-        ESP_LOGI(TAG, "I2C(IO%d/IO%d): No sensor attached yet", (int)PIN_I2C_SDA, (int)PIN_I2C_SCL);
-    }
-
-    i2c_del_master_bus(bus);
-    return res;
+    return hash;
 }
 
-/* Matches Python gateway/protocol.py: zlib.crc32(bw + red) & 0xFFFFFFFF */
-static uint32_t compute_frame_hash(const uint8_t *bw, const uint8_t *red)
+static void nvs_save_frame_hash(uint32_t hash)
 {
-    uint32_t crc = esp_rom_crc32_le(0, bw, SSD1683_PLANE_BYTES);
-    crc = esp_rom_crc32_le(crc, red, SSD1683_PLANE_BYTES);
-    return crc;
+    nvs_handle_t h;
+    if (nvs_open("eink", NVS_READWRITE, &h) == ESP_OK) {
+        if (nvs_set_u32(h, "frame_hash", hash) == ESP_OK) {
+            (void)nvs_commit(h);
+        }
+        nvs_close(h);
+    }
+}
+
+static esp_err_t paint_received_frame(uint32_t frame_hash, bool fast_refresh)
+{
+    uint32_t swreset_ms = 0;
+    esp_err_t err = ssd1683_init(&swreset_ms);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "SSD1683 init failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    const uint8_t *bw = s_fb_bw_red;
+    const uint8_t *red = s_fb_bw_red + EINK_PLANE_BYTES;
+
+    err = ssd1683_write_frame(bw, red);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "SSD1683 write_frame failed: %s", esp_err_to_name(err));
+        ssd1683_deep_sleep();
+        return err;
+    }
+
+    uint32_t refresh_ms = 0;
+    err = ssd1683_refresh_full(fast_refresh, &refresh_ms);
+    ssd1683_deep_sleep();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "SSD1683 refresh failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    s_rtc_frame_hash = frame_hash;
+    nvs_save_frame_hash(frame_hash);
+    ESP_LOGI(TAG, "E-Ink refreshed cleanly: hash=%08lx (%s, %lu ms)",
+             (unsigned long)frame_hash, fast_refresh ? "fast" : "std",
+             (unsigned long)refresh_ms);
+    return ESP_OK;
+}
+
+static void sample_scd41(bool do_full_co2, bool cold_boot, bool *out_present,
+                         scd41_reading_t *out_reading)
+{
+    memset(out_reading, 0, sizeof(*out_reading));
+    *out_present = false;
+
+    scd41_info_t info = {0};
+    if (scd41_init(&info) != ESP_OK || !info.present) {
+        return;
+    }
+    *out_present = true;
+
+    esp_err_t err;
+    if (do_full_co2) {
+        err = scd41_measure_single_shot(out_reading, cold_boot);
+        if (err == ESP_OK && out_reading->co2_valid) {
+            s_rtc_last_co2_ppm = out_reading->co2_ppm;
+        }
+    } else {
+        err = scd41_measure_single_shot_rht_only(out_reading);
+        if (err == ESP_OK) {
+            out_reading->co2_ppm = s_rtc_last_co2_ppm;
+            out_reading->co2_valid = false; /* cached CO2 from latest 5-min read */
+        }
+    }
+
+    (void)scd41_power_down();
+    scd41_deinit();
+}
+
+static void build_adv_telemetry(const scd41_reading_t *r, bool scd_ok, bool usb_on,
+                                bool cold_boot, eink_ble_adv_telemetry_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->version = EINK_PROTO_VERSION;
+    out->flags = 0;
+    if (r->co2_valid)  out->flags |= EINK_ADV_FLAG_CO2_FRESH;
+    if (usb_on)        out->flags |= EINK_ADV_FLAG_USB_POWERED;
+    if (scd_ok)        out->flags |= EINK_ADV_FLAG_SCD41_OK;
+    if (cold_boot)     out->flags |= EINK_ADV_FLAG_BOOT_FIRST;
+
+    out->seq = s_rtc_seq;
+    if (r->valid) {
+        out->temp_c_x100 = (int16_t)lroundf(r->temperature_c * 100.0f);
+        out->rh_pct_x100 = (uint16_t)lroundf(r->humidity_pct * 100.0f);
+    } else {
+        out->temp_c_x100 = INT16_MIN;
+        out->rh_pct_x100 = 0xFFFF;
+    }
+    out->co2_ppm = r->valid ? r->co2_ppm : s_rtc_last_co2_ppm;
+    out->bat_mv = 0; /* Battery ADC (IO0) enabled once LiPo + divider are wired */
+    out->current_frame_hash = s_rtc_frame_hash;
 }
 
 void app_main(void)
 {
-    /* Give host USB-Serial-JTAG monitor a moment to attach after reset */
-    vTaskDelay(pdMS_TO_TICKS(1500));
+    esp_sleep_wakeup_cause_t wake_cause = esp_sleep_get_wakeup_cause();
+    bool is_cold_boot = (wake_cause != ESP_SLEEP_WAKEUP_TIMER) || !s_rtc_initialized;
+    bool usb_connected = usb_serial_jtag_is_connected();
+
+    if (is_cold_boot && usb_connected) {
+        vTaskDelay(pdMS_TO_TICKS(1200));
+    }
+
+    /* Initialize NVS (required by NimBLE & persistent frame_hash) */
+    esp_err_t nvs_err = nvs_flash_init();
+    if (nvs_err == ESP_ERR_NVS_NO_FREE_PAGES || nvs_err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        nvs_err = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(nvs_err);
+
+    if (is_cold_boot) {
+        s_rtc_frame_hash = nvs_load_frame_hash();
+        s_rtc_seq = 0;
+        s_rtc_last_co2_ppm = 0;
+        s_rtc_initialized = true;
+    }
 
     uint8_t mac[6] = {0};
-    esp_read_mac(mac, ESP_MAC_WIFI_STA);
+    esp_read_mac(mac, ESP_MAC_BT);
 
     esp_chip_info_t chip = {0};
     esp_chip_info(&chip);
 
     ESP_LOGI(TAG, "==============================================================");
-    ESP_LOGI(TAG, " E-Ink HA Dashboard (Pure-C ESP-IDF %s) — Gateway v2 Frame", esp_get_idf_version());
-    ESP_LOGI(TAG, " Target: ESP32-C3 rev %d | MAC: %02X:%02X:%02X:%02X:%02X:%02X",
-             chip.revision, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-    ESP_LOGI(TAG, " EPD Pins: SCK=%d MOSI=%d CS=%d DC=%d RST=%d BUSY=%d",
-             (int)PIN_EPD_SCK, (int)PIN_EPD_MOSI, (int)PIN_EPD_CS,
-             (int)PIN_EPD_DC, (int)PIN_EPD_RST, (int)PIN_EPD_BUSY);
+    ESP_LOGI(TAG, " E-Ink HA Dashboard v2.0 (Pure-C NimBLE + SCD41 + SSD1683)");
+    ESP_LOGI(TAG, " ESP32-C3 rev %d | BT MAC: %02X:%02X:%02X:%02X:%02X:%02X | Mode: %s",
+             chip.revision, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+             usb_connected ? "USB-DEV (always-on BLE)" : "BATTERY (60s Deep Sleep)");
+    ESP_LOGI(TAG, " Cadence: T/RH every %ds | CO2 every %ds | Stored Hash: %08lx",
+             TELEMETRY_PERIOD_SEC, TELEMETRY_PERIOD_SEC * CO2_MEASURE_INTERVAL_CYCLES,
+             (unsigned long)s_rtc_frame_hash);
     ESP_LOGI(TAG, "==============================================================");
 
-    /* 1. Optional I2C scan on reserved pins (non-blocking, safe if unsoldered) */
-    i2c_probe_result_t i2c_res = probe_i2c_sensors();
+    /* Initialize NimBLE peripheral + GATT EINK v1 receiver */
+    ESP_ERROR_CHECK(ble_client_init(s_fb_bw_red, sizeof(s_fb_bw_red)));
 
-    /* 2. Initialize SSD1683 4.2" BWR E-Ink panel */
-    uint32_t swreset_ms = 0;
-    esp_err_t err = ssd1683_init(&swreset_ms);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "SSD1683 init FAILED: %s — halting", esp_err_to_name(err));
-        return;
+    bool force_co2_next = false;
+
+    while (true) {
+        int64_t cycle_start_us = esp_timer_get_time();
+        usb_connected = usb_serial_jtag_is_connected();
+
+        bool do_full_co2 = force_co2_next ||
+                           (s_rtc_seq == 0) ||
+                           ((s_rtc_seq % CO2_MEASURE_INTERVAL_CYCLES) == 0) ||
+                           (s_rtc_last_co2_ppm == 0);
+        bool discard_first = (s_rtc_seq == 0) && is_cold_boot;
+        force_co2_next = false;
+
+        /* 1. Read SCD41 (5s full CO2 every 5 min, 50ms fast RHT every 60 s) */
+        bool scd_ok = false;
+        scd41_reading_t reading = {0};
+        sample_scd41(do_full_co2, discard_first, &scd_ok, &reading);
+
+        s_rtc_seq++;
+
+        /* 2. Publish fresh telemetry in BLE Manufacturer Data (Company ID 0xE14B) */
+        eink_ble_adv_telemetry_t adv_pkt = {0};
+        build_adv_telemetry(&reading, scd_ok, usb_connected, is_cold_boot, &adv_pkt);
+        is_cold_boot = false;
+        ESP_ERROR_CHECK(ble_client_update_adv(&adv_pkt));
+
+        ESP_LOGI(TAG, "[Cycle #%u] BLE Adv '%s' | T=%.2f C | RH=%.1f%% | CO2=%u ppm (%s) | Hash=%08lx",
+                 (unsigned)adv_pkt.seq,
+                 ble_client_get_device_name(),
+                 reading.valid ? reading.temperature_c : -99.0f,
+                 reading.valid ? reading.humidity_pct : 0.0f,
+                 (unsigned)adv_pkt.co2_ppm,
+                 reading.co2_valid ? "fresh" : "cached",
+                 (unsigned long)adv_pkt.current_frame_hash);
+
+        /* 3. Wait for gateway GATT frame push (or cycle end) */
+        if (usb_connected) {
+            /* USB-powered bench/dev mode: stay connectable continuously for the full 60s slot */
+            while (true) {
+                int64_t elapsed_ms = (esp_timer_get_time() - cycle_start_us) / 1000;
+                int64_t remain_ms = ((int64_t)TELEMETRY_PERIOD_SEC * 1000) - elapsed_ms;
+                if (remain_ms <= 0) {
+                    break;
+                }
+                uint32_t wait_ms = (remain_ms > 2000) ? 2000 : (uint32_t)remain_ms;
+                ble_client_event_t evt = {0};
+                if (ble_client_wait_event(wait_ms, &evt)) {
+                    if (evt.force_co2_requested) {
+                        ESP_LOGI(TAG, "Gateway requested immediate CO2 measurement");
+                        force_co2_next = true;
+                        break;
+                    }
+                    if (evt.has_frame) {
+                        if (paint_received_frame(evt.frame_hash, evt.fast_refresh) == ESP_OK) {
+                            adv_pkt.current_frame_hash = s_rtc_frame_hash;
+                            (void)ble_client_update_adv(&adv_pkt);
+                        }
+                    }
+                }
+            }
+        } else {
+            /* Battery Deep-Sleep mode: brief 5 s adv window; extend if gateway connects */
+            ble_client_event_t evt = {0};
+            bool got_evt = ble_client_wait_event(BATTERY_ADV_WINDOW_MS, &evt);
+            if (!got_evt && ble_client_is_connected()) {
+                ESP_LOGI(TAG, "Gateway connected; extending awake window for GATT transfer");
+                got_evt = ble_client_wait_event(BATTERY_GATT_MAX_WAIT_MS, &evt);
+            }
+            if (got_evt && evt.has_frame) {
+                /* Wait briefly so gateway receives STATUS_OK notify cleanly before refresh */
+                vTaskDelay(pdMS_TO_TICKS(150));
+                ble_client_stop();
+                (void)paint_received_frame(evt.frame_hash, evt.fast_refresh);
+            } else {
+                ble_client_stop();
+            }
+
+            int64_t elapsed_us = esp_timer_get_time() - cycle_start_us;
+            int64_t sleep_us = ((int64_t)TELEMETRY_PERIOD_SEC * 1000000LL) - elapsed_us;
+            if (sleep_us < 5000000LL) {
+                sleep_us = 5000000LL;
+            }
+            ESP_LOGI(TAG, "Entering ESP32-C3 Deep Sleep for %.1f s (~20 uA)",
+                     (double)sleep_us / 1e6);
+            esp_sleep_enable_timer_wakeup((uint64_t)sleep_us);
+            esp_deep_sleep_start();
+        }
     }
-
-    /* 3. Hardware readback probe: Status (0x2F) & Die Temperature (0x1B) */
-    ssd1683_chip_info_t chip_info = {0};
-    err = ssd1683_probe_chip(&chip_info);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "SSD1683 probe returned %s (continuing)", esp_err_to_name(err));
-    }
-
-    /* 4. Load unmodified 400x300 Gateway-rendered BWR frame and compute protocol CRC32 */
-    epd_canvas_t canvas = {
-        .bw = s_fb_bw,
-        .red = s_fb_red,
-        .width = SSD1683_WIDTH,
-        .height = SSD1683_HEIGHT,
-    };
-    epd_gfx_load_planes(&canvas, demo_frame_bw, demo_frame_red);
-    uint32_t frame_hash = compute_frame_hash(s_fb_bw, s_fb_red);
-    ESP_LOGI(TAG, "Loaded Gateway v2 frame (CRC32 frame_hash = %08lx)", (unsigned long)frame_hash);
-
-    /* 5. Write BW (0x24) & RED (0x26) RAM planes over SPI2 DMA */
-    err = ssd1683_write_frame(s_fb_bw, s_fb_red);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Frame write FAILED: %s", esp_err_to_name(err));
-        return;
-    }
-
-    /* 6. Hardware RAM Readback Verification (0x41 + 0x27) across both planes */
-    ssd1683_ram_verify_t ram_verify = {0};
-    esp_err_t ver_err = ssd1683_verify_ram(s_fb_bw, s_fb_red, &ram_verify);
-    if (ver_err != ESP_OK) {
-        ESP_LOGW(TAG, "RAM verify returned %s", esp_err_to_name(ver_err));
-    }
-
-    /* 7. Trigger full 3-color OTP display refresh (standard high-contrast mode) */
-    uint32_t refresh_ms = 0;
-    err = ssd1683_refresh_full(false, &refresh_ms);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Display refresh FAILED: %s", esp_err_to_name(err));
-        return;
-    }
-
-    /* 8. Power down panel boost voltages into Deep Sleep Mode 2 */
-    ssd1683_deep_sleep();
-
-    /* 9. Final structured verification report */
-    const char *sensor_tag = i2c_res.scd41_found ? "SCD41" : (i2c_res.sht40_found ? "SHT40" : "NONE");
-    ESP_LOGI(TAG, "================ VERIFICATION SUMMARY ================");
-    ESP_LOGI(TAG, "  [1] FRAME CRC32     : %08lx (matches gateway protocol.py)", (unsigned long)frame_hash);
-    ESP_LOGI(TAG, "  [2] SWRESET BUSY    : PASS (%lu ms)", (unsigned long)swreset_ms);
-    ESP_LOGI(TAG, "  [3] CHIP READBACK   : Status=0x%02X | DieTemp=%s (%.2f C)",
-             chip_info.status_reg_2f,
-             chip_info.temp_valid ? "PASS" : "N/A",
-             chip_info.temp_celsius);
-    ESP_LOGI(TAG, "  [4] RAM READBACK    : %s (BW=%u/%u, RED=%u/%u)",
-             ram_verify.all_passed ? "PASS" : "CHECK",
-             (unsigned)ram_verify.bw_matched, (unsigned)ram_verify.bw_checked,
-             (unsigned)ram_verify.red_matched, (unsigned)ram_verify.red_checked);
-    ESP_LOGI(TAG, "  [5] 3C FULL REFRESH : PASS (%lu ms)", (unsigned long)refresh_ms);
-    ESP_LOGI(TAG, "  [6] I2C SENSOR      : %s", sensor_tag);
-    ESP_LOGI(TAG, "  [7] DEEP SLEEP      : PASS (0x10=0x11)");
-    ESP_LOGI(TAG, "============= BRING-UP VERIFICATION DONE =============");
 }

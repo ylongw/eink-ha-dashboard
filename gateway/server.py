@@ -1,17 +1,19 @@
 """
-Lightweight Zero-Bloat HTTP REST Gateway Server (stdlib + Pillow only).
+FnOS E-Ink Home Assistant Display & BLE Gateway Server.
 
 Endpoints:
   GET  /health
+  GET  /api/v1/ble/status
   GET  /api/v1/devices
   GET  /api/v1/devices/{id}/status
   PUT  /api/v1/devices/{id}/display     (also accepts POST for HA rest_command convenience)
-  POST /api/v1/devices/{id}/uplink      (60s sensor uplink + refresh decision)
+  POST /api/v1/devices/{id}/push        (trigger immediate BLE GATT frame push)
+  POST /api/v1/devices/{id}/uplink      (manual/HTTP 60s sensor uplink + refresh decision)
   GET  /api/v1/devices/{id}/preview.png (?scale=1|2)
   GET  /api/v1/devices/{id}/frame.bin   (compressed EINK v1 wire packet)
 
 Run:
-  python3 -m gateway.server --host 0.0.0.0 --port 8780
+  python3 -m gateway.server --host 0.0.0.0 --port 8780 --enable-ble
 """
 
 from __future__ import annotations
@@ -19,22 +21,31 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import re
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from . import __version__
+from .ble_transport import BleTransportManager
+from .ha_bridge import HomeAssistantBridge
 from .models import DisplayRequest, UplinkPacket, ValidationError
-from .scheduler import GatewayEngine
+from .scheduler import DevicePolicyConfig, GatewayEngine
 
 log = logging.getLogger("eink_gateway")
 
-_DEVICE_ROUTE_RE = re.compile(r"^/api/v1/devices/([A-Za-z0-9_.-]+)/(display|uplink|preview\.png|frame\.bin|status)$")
+_DEVICE_ROUTE_RE = re.compile(
+    r"^/api/v1/devices/([A-Za-z0-9_.-]+)/(display|uplink|push|preview\.png|frame\.bin|status)$"
+)
 
 
-def make_handler(engine: GatewayEngine) -> type[BaseHTTPRequestHandler]:
+def make_handler(
+    engine: GatewayEngine,
+    ble_mgr: BleTransportManager | None = None,
+) -> type[BaseHTTPRequestHandler]:
     class GatewayHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -53,9 +64,11 @@ def make_handler(engine: GatewayEngine) -> type[BaseHTTPRequestHandler]:
             body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
             self._send_bytes(status, "application/json; charset=utf-8", body)
 
-        def _read_json(self) -> Any:
+        def _read_json(self, *, allow_empty: bool = False) -> Any:
             raw_len = self.headers.get("Content-Length")
-            if not raw_len:
+            if not raw_len or int(raw_len) == 0:
+                if allow_empty:
+                    return {}
                 raise ValidationError("Missing Content-Length / JSON body")
             n = int(raw_len)
             if n > 2 * 1024 * 1024:
@@ -72,7 +85,17 @@ def make_handler(engine: GatewayEngine) -> type[BaseHTTPRequestHandler]:
             qs = parse_qs(parsed.query)
 
             if path == "/health":
-                self._send_json(HTTPStatus.OK, {"status": "ok", "version": __version__})
+                payload: dict[str, Any] = {"status": "ok", "version": __version__}
+                if ble_mgr is not None:
+                    payload["ble"] = ble_mgr.status_summary()
+                self._send_json(HTTPStatus.OK, payload)
+                return
+
+            if path == "/api/v1/ble/status":
+                self._send_json(
+                    HTTPStatus.OK,
+                    ble_mgr.status_summary() if ble_mgr is not None else {"running": False, "enabled": False},
+                )
                 return
 
             if path == "/api/v1/devices":
@@ -123,6 +146,11 @@ def make_handler(engine: GatewayEngine) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
 
+            ble_queued = False
+            if ble_mgr is not None:
+                force_push = req.policy.priority == "urgent" or st.current_frame_hash != res.encoded.frame_hash_hex
+                ble_queued = ble_mgr.notify_display_updated(device_id, force=force_push)
+
             self._send_json(
                 HTTPStatus.OK,
                 {
@@ -137,6 +165,7 @@ def make_handler(engine: GatewayEngine) -> type[BaseHTTPRequestHandler]:
                     "black_pct": round(res.black_ratio * 100, 1),
                     "red_pct": round(res.red_ratio * 100, 1),
                     "in_sync": st.current_frame_hash == res.encoded.frame_hash_hex,
+                    "ble_push_queued": ble_queued,
                     "preview_url": f"/api/v1/devices/{device_id}/preview.png?scale=2",
                     "frame_url": f"/api/v1/devices/{device_id}/frame.bin",
                 },
@@ -162,6 +191,17 @@ def make_handler(engine: GatewayEngine) -> type[BaseHTTPRequestHandler]:
                 self._handle_display_write(device_id)
                 return
 
+            if action == "push":
+                if ble_mgr is None:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "BLE transport is disabled"})
+                    return
+                queued = ble_mgr.notify_display_updated(device_id, force=True)
+                self._send_json(
+                    HTTPStatus.OK if queued else HTTPStatus.NOT_FOUND,
+                    {"device_id": device_id, "ble_push_queued": queued},
+                )
+                return
+
             if action == "uplink":
                 try:
                     data = self._read_json()
@@ -183,26 +223,106 @@ def make_handler(engine: GatewayEngine) -> type[BaseHTTPRequestHandler]:
     return GatewayHandler
 
 
-def create_server(host: str, port: int, engine: GatewayEngine | None = None) -> tuple[ThreadingHTTPServer, GatewayEngine]:
+def _load_config(config_path: str) -> dict[str, Any]:
+    if not config_path:
+        return {}
+    p = Path(config_path)
+    if not p.exists():
+        log.warning("Config file not found: %s (using defaults/env)", config_path)
+        return {}
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def create_server(
+    host: str,
+    port: int,
+    engine: GatewayEngine | None = None,
+    ble_mgr: BleTransportManager | None = None,
+) -> tuple[ThreadingHTTPServer, GatewayEngine]:
     eng = engine or GatewayEngine()
-    httpd = ThreadingHTTPServer((host, port), make_handler(eng))
+    httpd = ThreadingHTTPServer((host, port), make_handler(eng, ble_mgr=ble_mgr))
     return httpd, eng
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="FnOS E-Ink Home Assistant Display Gateway")
-    parser.add_argument("--host", default="0.0.0.0", help="Bind address (default: 0.0.0.0)")
-    parser.add_argument("--port", type=int, default=8780, help="HTTP port (default: 8780)")
+    parser = argparse.ArgumentParser(description="FnOS E-Ink Home Assistant Display & BLE Gateway")
+    parser.add_argument("--host", default=os.environ.get("GATEWAY_HOST", "0.0.0.0"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("GATEWAY_PORT", "8780")))
+    parser.add_argument("--config", default=os.environ.get("GATEWAY_CONFIG", ""))
+    parser.add_argument(
+        "--enable-ble",
+        action="store_true",
+        default=os.environ.get("ENABLE_BLE", "0").lower() in ("1", "true", "yes"),
+        help="Start background Bleak BLE scanner & GATT frame pusher",
+    )
+    parser.add_argument("--ble-adapter", default=os.environ.get("BLE_ADAPTER", "") or None)
     args = parser.parse_args()
 
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-    httpd, _ = create_server(args.host, args.port)
-    log.info("E-Ink HA Gateway v%s listening on http://%s:%d", __version__, args.host, args.port)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+
+    cfg = _load_config(args.config)
+    device_map: dict[str, str] = {}
+    room_names: dict[str, str] = {}
+    devices_cfg: dict[str, Any] = cfg.get("devices", {})
+
+    # Optional env override: EINK_DEVICE_MAP="AC:A2:6A:65:93:8E=living_room,EINK-938E=living_room"
+    env_map = os.environ.get("EINK_DEVICE_MAP", "").strip()
+    if env_map:
+        for pair in env_map.split(","):
+            if "=" in pair:
+                k, v = pair.split("=", 1)
+                device_map[k.strip().upper()] = v.strip()
+
+    for dev_id, dcfg in devices_cfg.items():
+        room = dcfg.get("room", dev_id)
+        room_names[dev_id] = room
+        for key in ("ble_mac", "ble_name"):
+            val = str(dcfg.get(key, "")).strip()
+            if val:
+                device_map[val.upper()] = dev_id
+
+    ha_bridge = HomeAssistantBridge.from_env(room_names=room_names)
+    engine = GatewayEngine(on_telemetry_uplink=ha_bridge.publish_telemetry)
+
+    for dev_id, dcfg in devices_cfg.items():
+        engine.register_device(
+            dev_id,
+            DevicePolicyConfig(
+                default_room=dcfg.get("room", dev_id),
+                mac_address=dcfg.get("ble_mac", ""),
+                min_refresh_sec=int(dcfg.get("min_refresh_sec", 300)),
+                temp_delta_c=float(dcfg.get("temp_delta_c", 0.3)),
+                humidity_delta_pct=float(dcfg.get("humidity_delta_pct", 2.0)),
+                co2_delta_ppm=int(dcfg.get("co2_delta_ppm", 50)),
+            ),
+        )
+        # Render an initial standby frame so first BLE wakeup can sync immediately if configured
+        init_display = dcfg.get("initial_display")
+        if init_display:
+            engine.update_display(dev_id, DisplayRequest.from_dict(init_display))
+
+    ble_mgr: BleTransportManager | None = None
+    if args.enable_ble:
+        ble_mgr = BleTransportManager(engine, device_map=device_map, adapter=args.ble_adapter)
+        ble_mgr.start()
+
+    httpd, _ = create_server(args.host, args.port, engine=engine, ble_mgr=ble_mgr)
+    log.info(
+        "E-Ink HA Gateway v%s listening on http://%s:%d (BLE=%s, devices=%s)",
+        __version__,
+        args.host,
+        args.port,
+        "ON" if args.enable_ble else "OFF",
+        list(devices_cfg.keys()) or ["auto"],
+    )
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         log.info("Shutting down gateway server...")
     finally:
+        if ble_mgr is not None:
+            ble_mgr.stop()
+        ha_bridge.close()
         httpd.server_close()
 
 

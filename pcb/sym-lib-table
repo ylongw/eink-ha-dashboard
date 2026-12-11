@@ -1,0 +1,4 @@
+(sym_lib_table
+  (version 7)
+  (lib (name "carrier")(type "KiCad")(uri "${KIPRJMOD}/carrier_parts.kicad_sym")(options "")(descr "E-Ink HA Dashboard Carrier PCB v0.1 local symbols"))
+)

@@ -12,6 +12,11 @@ __pycache__/
 .venv/
 tmp/
 
+# Local gateway secrets & runtime config (keep config.example.json tracked)
+gateway/.env
+gateway/config.json
+GLB/cad_review_notes.json
+
 # OS / Editor
 .DS_Store
 *.swp

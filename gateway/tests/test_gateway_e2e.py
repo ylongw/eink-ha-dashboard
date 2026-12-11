@@ -11,6 +11,15 @@ import urllib.error
 import urllib.request
 from PIL import Image, ImageDraw
 
+from gateway.ble_protocol import (
+    ADV_FLAG_CO2_FRESH,
+    ADV_FLAG_SCD41_OK,
+    ADV_FLAG_USB_POWERED,
+    CTRL_RSP_OK,
+    decode_adv_telemetry,
+    decode_ctrl_response,
+    encode_ctrl_begin,
+)
 from gateway.models import DisplayRequest, TelemetryData, UplinkPacket, ValidationError
 from gateway.protocol import (
     CODEC_ZLIB,
@@ -338,6 +347,28 @@ class TestGatewayE2E(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+    def test_ble_protocol_codec_matches_esp32_struct(self) -> None:
+        import struct
+
+        flags = ADV_FLAG_CO2_FRESH | ADV_FLAG_USB_POWERED | ADV_FLAG_SCD41_OK
+        raw_adv = struct.pack("<BBHhHHHI", 1, flags, 42, 2235, 6470, 575, 0, 0x718C9BE9)
+        self.assertEqual(len(raw_adv), 16)
+        dec = decode_adv_telemetry(raw_adv)
+        self.assertEqual(dec.seq, 42)
+        self.assertAlmostEqual(dec.temperature_c, 22.35, places=2)
+        self.assertAlmostEqual(dec.humidity_pct, 64.7, places=1)
+        self.assertEqual(dec.co2_ppm, 575)
+        self.assertEqual(dec.battery_pct, 100)  # USB powered
+        self.assertTrue(dec.co2_fresh)
+        self.assertTrue(dec.usb_powered)
+        self.assertTrue(dec.scd41_ok)
+        self.assertEqual(dec.current_frame_hash_hex, "718c9be9")
+
+        begin_pkt = encode_ctrl_begin(2880, 0x718C9BE9)
+        self.assertEqual(len(begin_pkt), 9)
+        self.assertEqual(begin_pkt[0], 0x01)
+        self.assertEqual(decode_ctrl_response(struct.pack("<BI", CTRL_RSP_OK, 0x718C9BE9)), (CTRL_RSP_OK, 0x718C9BE9))
 
 
 if __name__ == "__main__":
