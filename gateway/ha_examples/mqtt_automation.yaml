@@ -1,0 +1,56 @@
+# =============================================================================
+# Home Assistant 纯 MQTT 双向接入示例（零 configuration.yaml 改动、无需重启 HA！）
+#
+# 前提：在 HA「设置 -> 设备与服务 -> 添加集成 -> MQTT」填入 FnOS Broker 192.168.0.229:1883
+# 接入后：
+#   1. 传感器与按钮由 MQTT Auto-Discovery 自动创建整张设备卡片「客厅 墨水屏看板」
+#   2. 屏幕内容下发直接调用 HA 内置服务 `mqtt.publish` 发往 `eink_dashboard/living_room/display/set`
+# =============================================================================
+
+alias: "E-Ink 客厅看板同步 (MQTT)"
+description: "每 10 分钟或洗衣机待取状态变化时，将当前时间、洗衣机提醒与家庭待办经 MQTT 推送至客厅墨水屏"
+triggers:
+  - trigger: time_pattern
+    minutes: "/10"
+  - trigger: state
+    entity_id:
+      - input_boolean.washer_laundry_uncollected
+actions:
+  - action: mqtt.publish
+    data:
+      topic: "eink_dashboard/living_room/display/set"
+      payload: >-
+        {% set weekdays = ['周一','周二','周三','周四','周五','周六','周日'] %}
+        {% set now_str = now().strftime('%m/%d ') ~ weekdays[now().weekday()] ~ now().strftime(' %H:%M') %}
+        {% set washer_wait = is_state('input_boolean.washer_laundry_uncollected', 'on') %}
+        {% set ns = namespace(items=[]) %}
+
+        {% if washer_wait %}
+          {% set ns.items = ns.items + [{
+            'type': 'alert',
+            'text': '洗衣机已完成未取衣',
+            'tag': '待取',
+            'color': 'red'
+          }] %}
+        {% endif %}
+
+        {% set ns.items = ns.items + [
+          {'type': 'todo', 'text': '丢垃圾（厨余/回收）'},
+          {'type': 'info', 'text': '客厅米家温度', 'tag': states('sensor.duka_cn_blt_3_1plmu7tj10800_th2_temperature_p_2_1001') ~ '°C'},
+          {'type': 'done', 'text': 'MQTT 自动发现已上线'}
+        ] %}
+
+        {{ {
+          'mode': 'split',
+          'room': '客厅',
+          'time_text': now_str,
+          'panel': {
+            'title': '客厅动态',
+            'badge': {'text': '未取衣', 'color': 'red'} if washer_wait else {'text': '在线', 'color': 'black'},
+            'items': ns.items
+          },
+          'policy': {
+            'priority': 'urgent' if washer_wait else 'normal'
+          }
+        } | tojson }}
+mode: single

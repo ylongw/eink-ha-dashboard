@@ -45,6 +45,7 @@ _DEVICE_ROUTE_RE = re.compile(
 def make_handler(
     engine: GatewayEngine,
     ble_mgr: BleTransportManager | None = None,
+    ha_bridge: HomeAssistantBridge | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     class GatewayHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -88,6 +89,8 @@ def make_handler(
                 payload: dict[str, Any] = {"status": "ok", "version": __version__}
                 if ble_mgr is not None:
                     payload["ble"] = ble_mgr.status_summary()
+                if ha_bridge is not None:
+                    payload["ha"] = ha_bridge.status_summary()
                 self._send_json(HTTPStatus.OK, payload)
                 return
 
@@ -238,9 +241,10 @@ def create_server(
     port: int,
     engine: GatewayEngine | None = None,
     ble_mgr: BleTransportManager | None = None,
+    ha_bridge: HomeAssistantBridge | None = None,
 ) -> tuple[ThreadingHTTPServer, GatewayEngine]:
     eng = engine or GatewayEngine()
-    httpd = ThreadingHTTPServer((host, port), make_handler(eng, ble_mgr=ble_mgr))
+    httpd = ThreadingHTTPServer((host, port), make_handler(eng, ble_mgr=ble_mgr, ha_bridge=ha_bridge))
     return httpd, eng
 
 
@@ -263,6 +267,7 @@ def main() -> None:
     cfg = _load_config(args.config)
     device_map: dict[str, str] = {}
     room_names: dict[str, str] = {}
+    mac_map: dict[str, str] = {}
     devices_cfg: dict[str, Any] = cfg.get("devices", {})
 
     # Optional env override: EINK_DEVICE_MAP="AC:A2:6A:65:93:8E=living_room,EINK-938E=living_room"
@@ -276,12 +281,15 @@ def main() -> None:
     for dev_id, dcfg in devices_cfg.items():
         room = dcfg.get("room", dev_id)
         room_names[dev_id] = room
+        mac = str(dcfg.get("ble_mac", "")).strip()
+        if mac:
+            mac_map[dev_id] = mac
         for key in ("ble_mac", "ble_name"):
             val = str(dcfg.get(key, "")).strip()
             if val:
                 device_map[val.upper()] = dev_id
 
-    ha_bridge = HomeAssistantBridge.from_env(room_names=room_names)
+    ha_bridge = HomeAssistantBridge.from_env(room_names=room_names, mac_map=mac_map)
     engine = GatewayEngine(on_telemetry_uplink=ha_bridge.publish_telemetry)
 
     for dev_id, dcfg in devices_cfg.items():
@@ -306,7 +314,25 @@ def main() -> None:
         ble_mgr = BleTransportManager(engine, device_map=device_map, adapter=args.ble_adapter)
         ble_mgr.start()
 
-    httpd, _ = create_server(args.host, args.port, engine=engine, ble_mgr=ble_mgr)
+    def handle_mqtt_display(dev_id: str, payload: dict[str, Any]) -> None:
+        try:
+            req = DisplayRequest.from_dict(payload)
+            st, res = engine.update_display(dev_id, req)
+            log.info("[MQTT display/set] %s -> hash=%s (%dB)", dev_id, res.encoded.frame_hash_hex, res.encoded.payload_bytes)
+            if ble_mgr is not None:
+                force_push = req.policy.priority == "urgent" or st.current_frame_hash != res.encoded.frame_hash_hex
+                ble_mgr.notify_display_updated(dev_id, force=force_push)
+        except Exception as exc:
+            log.warning("[MQTT display/set] rejected for %s: %s", dev_id, exc)
+
+    def handle_mqtt_command(dev_id: str, cmd: str) -> None:
+        if cmd.lower() == "refresh" and ble_mgr is not None:
+            log.info("[MQTT command] force refresh requested for %s", dev_id)
+            ble_mgr.notify_display_updated(dev_id, force=True)
+
+    ha_bridge.set_command_callbacks(on_mqtt_display=handle_mqtt_display, on_mqtt_command=handle_mqtt_command)
+
+    httpd, _ = create_server(args.host, args.port, engine=engine, ble_mgr=ble_mgr, ha_bridge=ha_bridge)
     log.info(
         "E-Ink HA Gateway v%s listening on http://%s:%d (BLE=%s, devices=%s)",
         __version__,

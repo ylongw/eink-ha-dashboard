@@ -1,11 +1,22 @@
 services:
+  mosquitto:
+    image: ${MOSQUITTO_IMAGE:-eclipse-mosquitto:2}
+    container_name: eink-mqtt-broker
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - mosquitto_data:/mosquitto/data
+
   eink-gateway:
     build: .
-    image: local/eink-ha-gateway:0.3.0
+    image: local/eink-ha-gateway:0.3.1
     container_name: eink-ha-gateway
     restart: unless-stopped
     network_mode: host
     privileged: true
+    depends_on:
+      - mosquitto
     environment:
       - TZ=Asia/Shanghai
       - GATEWAY_HOST=0.0.0.0
@@ -13,11 +24,14 @@ services:
       - GATEWAY_CONFIG=/config/config.json
       - ENABLE_BLE=1
       - BLE_ADAPTER=hci0
-      # Optional: set HA_URL & HA_TOKEN (Long-Lived Access Token) to push sensor entities immediately
-      - HA_URL=${HA_URL:-http://192.168.0.175:8123}
-      - HA_TOKEN=${HA_TOKEN:-}
-      # Optional: if Mosquitto MQTT broker is installed later, fill MQTT_HOST
-      - MQTT_HOST=${MQTT_HOST:-}
+      - MQTT_HOST=${MQTT_HOST:-127.0.0.1}
       - MQTT_PORT=${MQTT_PORT:-1883}
+      - MQTT_USER=${MQTT_USER:-}
+      - MQTT_PASS=${MQTT_PASS:-}
+      - HA_URL=${HA_URL:-}
+      - HA_TOKEN=${HA_TOKEN:-}
     volumes:
       - ./config.json:/config/config.json:ro
+
+volumes:
+  mosquitto_data:

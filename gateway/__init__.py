@@ -1,3 +1,3 @@
-"""Deterministic 4.2" BWR E-Ink Display & BLE Gateway for Home Assistant."""
+"""Deterministic 4.2" BWR E-Ink Display & BLE/MQTT Gateway for Home Assistant."""
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
